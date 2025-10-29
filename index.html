@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Solar Cold Bank Peak-Shift Simulator</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Include Chart.js and its annotation plugin -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@3.7.1/dist/chart.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-annotation@1.4.0/dist/chartjs-plugin-annotation.min.js"></script>
+    <style>
+        /* Custom CSS for visual appeal */
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f0f4f8;
+        }
+        .card {
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.1);
+            border-radius: 1rem;
+            background: white;
+        }
+        #chartCanvas {
+            max-height: 450px;
+        }
+        .header-strip {
+            background: linear-gradient(90deg, #10b981 0%, #064e3b 100%);
+        }
+    </style>
+</head>
+<body class="min-h-screen p-4 sm:p-8 flex items-center justify-center">
+
+    <div class="w-full max-w-5xl">
+        
+        <!-- Header -->
+        <header class="header-strip card p-6 mb-8 text-white">
+            <h1 class="text-3xl font-bold mb-1">Solar Cold Bank Simulator</h1>
+            <p class="text-emerald-100">Visualize the impact of cold storage on the evening electricity peak.</p>
+        </header>
+
+        <!-- Main Content Grid -->
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            
+            <!-- Visualization Card -->
+            <div class="lg:col-span-2 card p-6">
+                <h2 class="text-xl font-semibold text-gray-800 mb-4">UAE Daily Grid Load Simulation (Gigawatts)</h2>
+                <div class="relative">
+                    <canvas id="chartCanvas"></canvas>
+                </div>
+                <!-- Status Message container -->
+                <p id="statusMessage" class="mt-4 text-center font-bold text-lg"></p>
+            </div>
+
+            <!-- Controls and Metrics Card -->
+            <div class="lg:col-span-1 flex flex-col space-y-6">
+                
+                <!-- Controls Card -->
+                <div class="card p-6 border-l-4 border-teal-500">
+                    <h3 class="text-lg font-semibold mb-3 text-teal-700">Storage Capacity</h3>
+                    <div class="flex flex-col space-y-4">
+                        <label for="storageCapacity" class="text-sm font-medium text-gray-600">Cold Storage Capacity (GW-hours)</label>
+                        <!-- Slider is maxed at 12 GWh, the required success point is 9 GWh -->
+                        <input type="range" id="storageCapacity" min="0" max="12" step="1" value="8" class="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer">
+                        <p class="text-xl font-bold text-teal-800"><span id="capacityValue">8</span> GWh</p>
+                    </div>
+                </div>
+
+                <!-- Metrics Card -->
+                <div class="card p-6 border-l-4 border-yellow-500 flex-grow">
+                    <h3 class="text-lg font-semibold mb-4 text-yellow-700">Projected Impact</h3>
+                    <div class="space-y-3">
+                        <div class="flex justify-between items-center">
+                            <span class="text-gray-600">Baseline Peak Load:</span>
+                            <span id="baselinePeak" class="text-2xl font-extrabold text-red-600">37 GW</span>
+                        </div>
+                        <div class="flex justify-between items-center pt-2 border-t">
+                            <span class="text-gray-600">New Peak Load:</span>
+                            <span id="newPeak" class="text-2xl font-extrabold text-green-600">37 GW</span>
+                        </div>
+                        <div class="flex justify-between items-center pt-2 border-t">
+                            <span class="text-gray-600">Peak Reduction:</span>
+                            <span id="reductionPercentage" class="text-2xl font-extrabold text-blue-600">0%</span>
+                        </div>
+                    </div>
+                    <p class="mt-6 text-sm text-gray-500">Move the slider to see how increasing Solar Cold Bank capacity flattens the evening energy spike.</p>
+                </div>
+
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // Data for a typical UAE Summer day (hourly demand in Gigawatts)
+        // NOTE: Baseline peak is adjusted to 37 GW (index 18) to allow for success within the 12 GWh range.
+        const labels = Array.from({length: 24}, (_, i) => `${i.toString().padStart(2, '0')}:00`);
+        const BASELINE_DEMAND = [
+            15, 14, 13, 13, 12, 12, // 00:00 - 05:00 (Low)
+            13, 14, 16, 18, 20, 22, // 06:00 - 11:00 (Ramp up)
+            24, 25, 26, 27, 28, 30, // 12:00 - 17:00 (Daytime AC load)
+            35, 37, 32, 28, 24, 20 // 18:00 - 23:00 (The Critical Evening Peak) -> PEAK IS NOW 37 GW
+        ];
+        
+        // Data for Solar Production (simple model: high 10:00 - 16:00, zero otherwise)
+        const SOLAR_PRODUCTION = [
+            0, 0, 0, 0, 0, 0, 
+            0, 5, 10, 15, 18, 20, 
+            22, 22, 20, 15, 8, 0, // Dips to zero around 18:00 (6 PM)
+            0, 0, 0, 0
+        ];
+
+        let myChart;
+        // CRITICAL_PEAK_THRESHOLD: If the New Peak Load is below 35 GW, the solution is a SUCCESS.
+        // The success point is now 9 GWh (reduces 37 GW peak to 34.75 GW).
+        const CRITICAL_PEAK_THRESHOLD = 35; 
+        
+        const ctx = document.getElementById('chartCanvas').getContext('2d');
+        const capacitySlider = document.getElementById('storageCapacity');
+        const capacityValueDisplay = document.getElementById('capacityValue');
+        const baselinePeakDisplay = document.getElementById('baselinePeak');
+        const newPeakDisplay = document.getElementById('newPeak');
+        const reductionPercentageDisplay = document.getElementById('reductionPercentage');
+        const statusMessage = document.getElementById('statusMessage');
+
+        const BASELINE_PEAK = Math.max(...BASELINE_DEMAND);
+
+        // Function to run the simulation and update the chart
+        function runSimulation(storageCapacityGWh) {
+            capacityValueDisplay.textContent = storageCapacityGWh;
+            baselinePeakDisplay.textContent = `${BASELINE_PEAK} GW`;
+
+            // 1. Calculate the Demand Shift (Discharge Phase: 17:00 to 22:00)
+            const shiftedDemand = [...BASELINE_DEMAND];
+            let peakReduction = 0;
+            
+            // Hours to target for peak reduction (17:00 to 21:00) indices 17, 18, 19, 20
+            const peakHours = [17, 18, 19, 20]; 
+
+            // Distribute the stored cold energy (load reduction) over the peak hours
+            if (storageCapacityGWh > 0) {
+                
+                // Distribute capacity over the 4 peak hours (17:00 to 21:00)
+                let reductionPerPeakHour = storageCapacityGWh / peakHours.length;
+
+                peakHours.forEach(hourIndex => {
+                    // Maximum reduction limit is 50% of the baseline demand for stability
+                    let maxPossibleReduction = BASELINE_DEMAND[hourIndex] * 0.5; 
+                    let reductionBasedOnCapacity = reductionPerPeakHour;
+                    
+                    let actualReduction = Math.min(reductionBasedOnCapacity, maxPossibleReduction); 
+                    
+                    shiftedDemand[hourIndex] -= actualReduction;
+                });
+                
+                // After shifting, find the new highest point
+                const actualShiftedPeak = Math.max(...shiftedDemand);
+                
+                // Recalculate reduction percentage based on the final highest peak
+                peakReduction = ((BASELINE_PEAK - actualShiftedPeak) / BASELINE_PEAK) * 100;
+
+                newPeakDisplay.textContent = `${actualShiftedPeak.toFixed(1)} GW`;
+                reductionPercentageDisplay.textContent = `${peakReduction.toFixed(1)}%`;
+                
+                // --- Failure/Success Status Logic ---
+                if (actualShiftedPeak >= CRITICAL_PEAK_THRESHOLD) {
+                    statusMessage.className = 'mt-4 text-center font-bold text-xl text-red-700';
+                    statusMessage.textContent = `CRITICAL FAILURE: Peak Load is ${actualShiftedPeak.toFixed(1)} GW. We need more capacity (9 GWh is required) to solve the crisis.`;
+                } else {
+                    statusMessage.className = 'mt-4 text-center font-bold text-xl text-emerald-700';
+                    statusMessage.textContent = `SUCCESS: Peak Load is ${actualShiftedPeak.toFixed(1)} GW. The Cold Bank solves the grid crisis!`;
+                }
+                // --- End Status Logic ---
+
+            } else {
+                // Scenario: Cold Bank Capacity is 0 GWh (Unused)
+                const actualShiftedPeak = BASELINE_PEAK;
+                newPeakDisplay.textContent = `${actualShiftedPeak.toFixed(1)} GW`;
+                reductionPercentageDisplay.textContent = `0.0%`;
+                statusMessage.className = 'mt-4 text-center font-medium text-lg text-gray-500';
+                statusMessage.textContent = 'Use the slider to activate the Solar Cold Bank and see the peak flattening effect.';
+            }
+
+
+            // Update Chart
+            if (myChart) {
+                myChart.data.datasets[1].data = shiftedDemand;
+                myChart.update();
+            } else {
+                createChart(shiftedDemand);
+            }
+        }
+
+        // Function to create the initial Chart
+        function createChart(shiftedDemand) {
+            myChart = new Chart(ctx, {
+                type: 'line',
+                data: {
+                    labels: labels,
+                    datasets: [
+                        {
+                            label: 'Baseline Demand (Current)',
+                            data: BASELINE_DEMAND,
+                            borderColor: '#ef4444', // Red for danger/current
+                            backgroundColor: 'rgba(239, 68, 68, 0.1)',
+                            borderWidth: 3,
+                            fill: true,
+                            tension: 0.4,
+                            pointRadius: 0
+                        },
+                        {
+                            label: 'Demand with Cold Bank',
+                            data: shiftedDemand,
+                            borderColor: '#10b981', // Emerald for solution/green
+                            backgroundColor: 'rgba(16, 185, 129, 0.2)',
+                            borderWidth: 3,
+                            fill: true,
+                            tension: 0.4,
+                            pointRadius: 0
+                        },
+                        {
+                            label: 'Daytime Solar Availability',
+                            data: SOLAR_PRODUCTION,
+                            borderColor: '#f59e0b', // Amber for solar
+                            backgroundColor: 'rgba(245, 158, 11, 0.1)',
+                            borderWidth: 2,
+                            borderDash: [5, 5],
+                            fill: false,
+                            tension: 0.4,
+                            pointRadius: 0
+                        }
+                    ]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    scales: {
+                        y: {
+                            title: {
+                                display: true,
+                                text: 'Power Demand (GW)'
+                            },
+                            beginAtZero: true,
+                            max: 40, // Set a fixed max for better comparison
+                            grace: '5%' 
+                        },
+                        x: {
+                            title: {
+                                display: true,
+                                text: 'Hour of Day'
+                            }
+                        }
+                    },
+                    plugins: {
+                        legend: {
+                            position: 'top',
+                            labels: {
+                                usePointStyle: true,
+                                padding: 20
+                            }
+                        },
+                        tooltip: {
+                            callbacks: {
+                                label: function(context) {
+                                    let label = context.dataset.label || '';
+                                    if (label) {
+                                        label += ': ';
+                                    }
+                                    if (context.parsed.y !== null) {
+                                        label += context.parsed.y.toFixed(1) + ' GW';
+                                    }
+                                    return label;
+                                }
+                            }
+                        },
+                        // Configure the annotation plugin to draw the threshold line
+                        annotation: {
+                            annotations: {
+                                line1: {
+                                    type: 'line',
+                                    yMin: CRITICAL_PEAK_THRESHOLD,
+                                    yMax: CRITICAL_PEAK_THRESHOLD,
+                                    borderColor: 'rgb(255, 99, 132)',
+                                    borderWidth: 2,
+                                    borderDash: [8, 8],
+                                    label: {
+                                        content: 'CRITICAL GRID STRESS THRESHOLD (35 GW)',
+                                        enabled: true,
+                                        position: 'start',
+                                        backgroundColor: 'rgba(255, 99, 132, 0.9)',
+                                        color: 'white',
+                                        font: {
+                                            size: 10,
+                                            weight: 'bold'
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        // Event listener for the slider
+        capacitySlider.addEventListener('input', (e) => {
+            runSimulation(parseInt(e.target.value));
+        });
+
+        // Initial run when the page loads
+        window.onload = () => {
+            // Start at 8 GWh (the failure edge) to clearly demonstrate the success shift to 9 GWh
+            capacitySlider.value = 8;
+            runSimulation(8);
+        };
+    </script>
+</body>
+</html>
